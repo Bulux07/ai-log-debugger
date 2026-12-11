@@ -19,7 +19,6 @@ jobs:
           POSTGRES_DB: logdebugger_test
         ports:
           - 5432:5432
-        # Don't start the steps until Postgres is ready to accept connections.
         options: >-
           --health-cmd "pg_isready -U test -d logdebugger_test"
           --health-interval 5s
@@ -27,15 +26,14 @@ jobs:
           --health-retries 10
 
     env:
-      # conftest.py reads this, just like it reads your .env on your laptop.
       TEST_DATABASE_URL: postgresql://test:test@127.0.0.1:5432/logdebugger_test
 
     steps:
       - name: Get the code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.13"
           cache: pip
@@ -44,17 +42,87 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
 
-      # The tests build the tables with `alembic upgrade head` themselves.
       - name: Run tests
         run: pytest
 
   build:
-    # Only runs if the tests passed.
+    # Only runs if the tests passed. Proves the image still builds.
     needs: test
     runs-on: ubuntu-latest
     steps:
       - name: Get the code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Build the container image
         run: podman build -f Containerfile -t ai-log-debugger .
+
+  deploy:
+    # Only for pushes to main, and only after tests and build passed.
+    needs: [test, build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    # One deploy at a time; a newer push waits instead of racing the older one.
+    concurrency:
+      group: deploy
+      cancel-in-progress: false
+
+    permissions:
+      id-token: write   # lets this job request GitHub's short-lived ID badge (OIDC)
+      contents: read
+
+    env:
+      AWS_REGION: us-east-2
+      ECR_REPOSITORY: ai-log-debugger
+      ECS_CLUSTER: ai-log-debugger-cluster
+      ECS_SERVICE: ai-log-debugger-task-service-u8znsvbr
+      TASK_FAMILY: ai-log-debugger-task
+      CONTAINER_NAME: api
+
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v5
+
+      # Swap GitHub's badge for a temporary AWS role. No stored AWS keys.
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Tag the image with the commit ID, so every image traces back to a commit.
+      - name: Build and push the image to ECR
+        id: build
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          echo "::add-mask::$ACCOUNT_ID"
+          REGISTRY="$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+          IMAGE="$REGISTRY/$ECR_REPOSITORY:${{ github.sha }}"
+          aws ecr get-login-password --region "$AWS_REGION" | podman login --username AWS --password-stdin "$REGISTRY"
+          podman build -f Containerfile -t "$IMAGE" .
+          podman push "$IMAGE"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      # Copy the task definition that is running now...
+      - name: Download the current task definition
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition "$TASK_FAMILY" \
+            --query taskDefinition > task-definition.json
+
+      # ...and swap in the new image. Secrets, logging and ports stay as they are.
+      - name: Put the new image into the task definition
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          image: ${{ steps.build.outputs.image }}
+
+      - name: Deploy to ECS
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
